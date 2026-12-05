@@ -544,11 +544,17 @@ fn main() -> Result<()> {
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         #[cfg(windows)]
         Command::Preload { paths, jobs, used, all } => {
-            let jobs = jobs
-                .or_else(|| std::env::var("LEILA_PRELOAD_JOBS").ok()?.trim().parse().ok())
-                .filter(|&n| n > 0);
+            let configured = std::env::var("LEILA_PRELOAD_JOBS").ok().and_then(|v| v.trim().parse().ok());
+            let explicit = preload_jobs(jobs, configured, None);
+            let ram_bytes = if explicit.is_none() {
+                leila_hle::streamline::ram_and_page_files().map(|(ram, _)| ram)
+            } else {
+                None
+            };
+            let jobs = preload_jobs(jobs, configured, ram_bytes);
             if let Some(n) = jobs {
-                println!("Preloading on {n} threads at a time (LEILA_PRELOAD_JOBS / --jobs).");
+                let reason = if explicit.is_some() { "LEILA_PRELOAD_JOBS / --jobs" } else { "low-memory default" };
+                println!("Preloading on {n} threads at a time ({reason}).");
             }
             play::explain_preload();
             #[cfg(windows)]
@@ -710,6 +716,17 @@ fn report_policy_violations<P: AsRef<Path>>(
     Ok(())
 }
 
+// Darner also caps shader concurrency when memory headroom is low. Use a
+// conservative two-worker default for low-RAM hosts; do not change explicit
+// overrides or limit the separate in-game renderer.
+#[cfg(any(windows, test))]
+fn preload_jobs(cli: Option<usize>, configured: Option<usize>, physical: Option<u64>) -> Option<usize> {
+    const LOW_RAM_BYTES: u64 = 20 * (1 << 30);
+    cli.filter(|&n| n > 0)
+        .or_else(|| configured.filter(|&n| n > 0))
+        .or_else(|| physical.filter(|&bytes| bytes > 0 && bytes <= LOW_RAM_BYTES).map(|_| 2))
+}
+
 #[cfg(windows)]
 fn preload_used(requested: bool, all: bool, recorded: bool) -> bool {
     !all && (requested || recorded)
@@ -732,6 +749,20 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 mod tests {
     use super::{Cli, Command};
     use clap::Parser;
+
+    #[test]
+    fn preload_caps_low_ram_automatically_without_overriding_explicit_jobs() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::preload_jobs(None, None, Some(16 * gib)), Some(2));
+        assert_eq!(super::preload_jobs(None, None, Some(20 * gib)), Some(2));
+        assert_eq!(super::preload_jobs(None, None, Some(20 * gib + 1)), None);
+        assert_eq!(super::preload_jobs(None, None, Some(32 * gib)), None);
+        assert_eq!(super::preload_jobs(None, None, None), None);
+        assert_eq!(super::preload_jobs(None, None, Some(0)), None);
+        assert_eq!(super::preload_jobs(Some(6), Some(4), Some(16 * gib)), Some(6));
+        assert_eq!(super::preload_jobs(None, Some(4), Some(16 * gib)), Some(4));
+        assert_eq!(super::preload_jobs(Some(0), Some(0), Some(16 * gib)), Some(2));
+    }
 
     const SHADER_COMMANDS: &[&[&str]] = &[
         &["translate", "synthetic-input"],
