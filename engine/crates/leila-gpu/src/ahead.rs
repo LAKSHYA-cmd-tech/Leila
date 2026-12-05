@@ -238,12 +238,15 @@ fn fill() {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
+        let refill_card = card < card_want && !ram_high && !card_high;
+        // While the pool is full (or blocked by memory pressure), avoid
+        // asking DXGI for the budget on each idle pass. Preserve the budget
+        // check used to finish the initial fill and every check before a refill.
+        let check_initial_fill = !said && shared >= want && card < want;
         let card_room = card_wanted
+            && (refill_card || check_initial_fill)
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * card_pct());
-        let (more_shared, more_card) = (
-            shared < want && !ram_high,
-            card < card_want && card_room && !ram_high && !card_high,
-        );
+        let (more_shared, more_card) = (shared < want && !ram_high, refill_card && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
